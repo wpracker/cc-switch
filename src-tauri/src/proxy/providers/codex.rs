@@ -1,4 +1,4 @@
-//! Codex (OpenAI) Provider Adapter
+﻿//! Codex (OpenAI) Provider Adapter
 //!
 //! 仅透传模式，支持直连 OpenAI API
 //!
@@ -205,7 +205,11 @@ fn infer_codex_chat_reasoning_config(
         return Some(config);
     }
 
-    let haystack = format!("{name} {base_url} {model}");
+    let upstream_model = codex_provider_upstream_model(provider)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let haystack = format!("{name} {base_url} {model} {upstream_model}");
 
     if haystack.contains("deepseek") {
         return Some(CodexChatReasoningConfig {

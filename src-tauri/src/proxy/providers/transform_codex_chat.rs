@@ -276,7 +276,12 @@ pub fn responses_to_chat_completions_with_reasoning(
     }
 
     if let Some(input) = body.get("input") {
-        append_responses_input_as_chat_messages(input, &mut messages, &tool_context)?;
+        append_responses_input_as_chat_messages(
+            input,
+            &mut messages,
+            &tool_context,
+            should_strip_non_tool_call_reasoning_content(&body, reasoning_config),
+        )?;
     }
     let messages = collapse_system_messages_to_head(messages);
     result["messages"] = json!(messages);
@@ -539,6 +544,7 @@ fn append_responses_input_as_chat_messages(
     input: &Value,
     messages: &mut Vec<Value>,
     tool_context: &CodexToolContext,
+    strip_non_tool_call_reasoning: bool,
 ) -> Result<(), ProxyError> {
     let mut pending_tool_calls = Vec::new();
     let mut pending_reasoning: Option<String> = None;
@@ -583,6 +589,9 @@ fn append_responses_input_as_chat_messages(
         &mut last_assistant_index,
     );
     backfill_tool_call_reasoning_placeholders(messages);
+    if strip_non_tool_call_reasoning {
+        strip_non_tool_call_reasoning_content(messages);
+    }
     Ok(())
 }
 
@@ -881,6 +890,55 @@ fn ensure_tool_call_reasoning_content(message: &mut Value) {
             Value::String("tool call".to_string()),
         );
     }
+}
+
+fn should_strip_non_tool_call_reasoning_content(
+    _body: &Value,
+    _config: Option<&CodexChatReasoningConfig>,
+) -> bool {
+    // Always strip non-tool-call reasoning_content when converting from
+    // Responses to Chat Completions.
+    //
+    // reasoning_content is an *output* field in the Chat Completions API
+    // (used by DeepSeek, Kimi/Moonshot, and similar thinking models).  It is
+    // never meant to be sent *back* as input — doing so wastes context tokens
+    // and, for long conversations, causes the request to exceed the model's
+    // maximum context length (e.g. DeepSeek's 1 048 565-token limit).
+    //
+    // The only exception is reasoning that immediately preceded a tool call:
+    // providers such as DeepSeek require the assistant message that carries
+    // tool_calls to also carry the reasoning_content that led to those calls.
+    // strip_non_tool_call_reasoning_content preserves reasoning_content on
+    // such messages and only removes it from plain assistant turns.
+    //
+    // Previously this was gated on detecting "deepseek" in the provider name,
+    // URL, or model — but that fails for aggregator / proxy providers (e.g.
+    // opencode.ai) that route to DeepSeek internally without exposing the
+    // DeepSeek brand in their configuration.  Stripping unconditionally is
+    // safe: for providers that do not use reasoning_content the field is
+    // simply absent, making the operation a no-op.
+    true
+}
+
+fn strip_non_tool_call_reasoning_content(messages: &mut [Value]) {
+    for message in messages.iter_mut() {
+        let is_assistant =
+            message.get("role").and_then(|value| value.as_str()) == Some("assistant");
+        if !is_assistant || assistant_message_has_tool_calls(message) {
+            continue;
+        }
+
+        if let Some(obj) = message.as_object_mut() {
+            obj.remove("reasoning_content");
+        }
+    }
+}
+
+fn assistant_message_has_tool_calls(message: &Value) -> bool {
+    message
+        .get("tool_calls")
+        .and_then(|value| value.as_array())
+        .is_some_and(|calls| !calls.is_empty())
 }
 
 fn attach_reasoning_to_last_assistant(
@@ -2374,7 +2432,10 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_to_chat_passes_reasoning_content_back_to_assistant_message() {
+    fn responses_request_to_chat_strips_non_tool_call_reasoning_from_assistant_message() {
+        // Reasoning items are still *attached* to the assistant message during
+        // conversion, but non-tool-call reasoning_content is then stripped
+        // because it is an output-only field that should not be sent back.
         let input = json!({
             "model": "gpt-5.4",
             "input": [
@@ -2404,16 +2465,16 @@ mod tests {
 
         assert_eq!(messages[0]["role"], "assistant");
         assert_eq!(messages[0]["content"], "I will check the files.");
-        assert_eq!(
-            messages[0]["reasoning_content"],
-            "Need to inspect the repo."
-        );
+        assert!(messages[0].get("reasoning_content").is_none());
         assert_eq!(messages[1]["role"], "user");
         assert!(messages[1].get("reasoning_content").is_none());
     }
 
     #[test]
-    fn responses_request_to_chat_attaches_trailing_reasoning_to_previous_assistant() {
+    fn responses_request_to_chat_strips_trailing_reasoning_from_previous_assistant() {
+        // Trailing reasoning is attached to the preceding assistant message
+        // during conversion, but then stripped because the assistant message
+        // has no tool_calls.
         let input = json!({
             "model": "gpt-5.4",
             "input": [
@@ -2441,16 +2502,15 @@ mod tests {
 
         assert_eq!(messages[0]["role"], "assistant");
         assert_eq!(messages[0]["content"], "I checked the files.");
-        assert_eq!(
-            messages[0]["reasoning_content"],
-            "The answer came from README."
-        );
+        assert!(messages[0].get("reasoning_content").is_none());
         assert_eq!(messages[1]["role"], "user");
         assert!(messages[1].get("reasoning_content").is_none());
     }
 
     #[test]
-    fn responses_request_to_chat_keeps_embedded_assistant_reasoning() {
+    fn responses_request_to_chat_strips_embedded_assistant_reasoning() {
+        // Embedded reasoning_content on a plain assistant message (no tool
+        // calls) is stripped — it is an output-only field.
         let input = json!({
             "model": "gpt-5.4",
             "input": [
@@ -2468,10 +2528,7 @@ mod tests {
 
         assert_eq!(messages[0]["role"], "assistant");
         assert_eq!(messages[0]["content"], "Done.");
-        assert_eq!(
-            messages[0]["reasoning_content"],
-            "I need to preserve thinking history."
-        );
+        assert!(messages[0].get("reasoning_content").is_none());
     }
 
     #[test]
@@ -2595,6 +2652,174 @@ mod tests {
         assert_eq!(messages[0]["tool_calls"][0]["id"], "call_1");
         assert_eq!(messages[0]["reasoning_content"], "Need to read a file.");
         assert_eq!(messages[1]["role"], "tool");
+    }
+
+    #[test]
+    fn deepseek_chat_conversion_strips_non_tool_call_reasoning_but_keeps_tool_call_reasoning() {
+        let config = CodexChatReasoningConfig {
+            supports_thinking: Some(true),
+            supports_effort: Some(true),
+            thinking_param: Some("thinking".to_string()),
+            effort_param: Some("reasoning_effort".to_string()),
+            effort_value_mode: Some("deepseek".to_string()),
+            output_format: Some("reasoning_content".to_string()),
+        };
+        let input = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "reasoning_content": "Long prior answer reasoning that should not be replayed.",
+                    "content": "Done."
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"README.md\"}",
+                    "reasoning_content": "Need to read the file before answering."
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "Readme content"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Continue"
+                }
+            ]
+        });
+
+        let result = responses_to_chat_completions_with_reasoning(input, Some(&config)).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+
+        assert_eq!(messages[0]["role"], "assistant");
+        assert!(messages[0].get("reasoning_content").is_none());
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            messages[1]["reasoning_content"],
+            "Need to read the file before answering."
+        );
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[3]["role"], "user");
+    }
+
+    #[test]
+    fn deepseek_chat_conversion_keeps_historical_tool_call_reasoning_after_later_assistant_turn() {
+        let config = CodexChatReasoningConfig {
+            supports_thinking: Some(true),
+            supports_effort: Some(true),
+            thinking_param: Some("thinking".to_string()),
+            effort_param: Some("reasoning_effort".to_string()),
+            effort_value_mode: Some("deepseek".to_string()),
+            output_format: Some("reasoning_content".to_string()),
+        };
+        let input = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"README.md\"}",
+                    "reasoning_content": "Need to inspect README before answering."
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "Readme content"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Summarize it"
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "reasoning_content": "Long plain assistant reasoning that can be dropped.",
+                    "content": "The README explains the project."
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Continue"
+                }
+            ]
+        });
+
+        let result = responses_to_chat_completions_with_reasoning(input, Some(&config)).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            messages[0]["reasoning_content"],
+            "Need to inspect README before answering."
+        );
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[3]["role"], "assistant");
+        assert!(messages[3].get("reasoning_content").is_none());
+        assert_eq!(messages[4]["role"], "user");
+    }
+
+    #[test]
+    fn unknown_provider_strips_non_tool_call_reasoning_without_config() {
+        // Simulates an aggregator / proxy provider (e.g. opencode.ai) that
+        // routes to DeepSeek internally.  CC Switch cannot infer a reasoning
+        // config from the provider name or URL, so reasoning_config is None.
+        // Non-tool-call reasoning_content must still be stripped to avoid
+        // exceeding the upstream model's context length.
+        let input = json!({
+            "model": "gpt-5.5",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "reasoning_content": "Long reasoning from a previous turn that should not be replayed.",
+                    "content": "Done."
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"README.md\"}",
+                    "reasoning_content": "Need to read the file before answering."
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "Readme content"
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Continue"
+                }
+            ]
+        });
+
+        // No reasoning config — simulates an unrecognized provider.
+        let result = responses_to_chat_completions(input).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+
+        // Plain assistant turn: reasoning_content stripped.
+        assert_eq!(messages[0]["role"], "assistant");
+        assert!(messages[0].get("reasoning_content").is_none());
+        // Tool-call assistant turn: reasoning_content preserved.
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(
+            messages[1]["reasoning_content"],
+            "Need to read the file before answering."
+        );
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[3]["role"], "user");
     }
 
     #[test]
